@@ -1,16 +1,53 @@
 import os
 import datetime
 from decimal import Decimal
+from typing import Optional
+from xml.etree import ElementTree as ET
 
 import pytest
 
 from ofxstatement import exceptions
+from ofxstatement.ofx import OfxWriter
+from ofxstatement.statement import Statement
 from ofxstatement.ui import UI
-from ofxstatement.plugins.iso20022 import Iso20022Plugin
+from ofxstatement.plugins.iso20022 import Iso20022Parser, Iso20022Plugin
 
 
 HERE = os.path.dirname(__file__)
 SAMPLES_DIR = os.path.join(HERE, "samples")
+
+
+@pytest.mark.parametrize(
+    ("crdeb", "domain", "family", "subfamily", "expected"),
+    [
+        ("DBIT", "PMNT", "CCRD", "POSD", "POS"),
+        ("DBIT", "PMNT", "CCRD", "CHRG", "SRVCHG"),
+        ("DBIT", "PMNT", "CCRD", "CWDL", "ATM"),
+        ("DBIT", "PMNT", "CCRD", "XBCW", "ATM"),
+        ("DBIT", "PMNT", "ICDT", "BOOK", "XFER"),
+        ("DBIT", "PMNT", "ICDT", "DMCT", "PAYMENT"),
+        ("DBIT", "ACMT", "ADOP", "CHRG", "SRVCHG"),
+        ("DBIT", "PMNT", "CNTR", "CWDL", "CASH"),
+        ("CRDT", "PMNT", "RCDT", "ATXN", "CREDIT"),
+        ("CRDT", "PMNT", "RCDT", "SALA", "DIRECTDEP"),
+        ("DBIT", "PMNT", "RDDT", "ESDD", "DIRECTDEBIT"),
+        ("DBIT", None, None, None, "DEBIT"),
+        ("CRDT", None, None, None, "CREDIT"),
+        (None, None, None, None, "OTHER"),
+    ],
+)
+def test_map_transaction_type(
+    crdeb: Optional[str],
+    domain: Optional[str],
+    family: Optional[str],
+    subfamily: Optional[str],
+    expected: str,
+) -> None:
+    parser = Iso20022Parser("")
+
+    assert (
+        parser._map_transaction_type(crdeb, domain, family, subfamily) == expected
+    )
 
 
 def test_parse_simple() -> None:
@@ -55,6 +92,62 @@ def test_parse_unconfigured_currency() -> None:
     # WHEN
     with pytest.raises(exceptions.ParseError):
         stmt = parser.parse()
+
+
+@pytest.mark.parametrize("amount_tag", ["TxAmt", "InstdAmt"])
+@pytest.mark.parametrize(
+    ("end_to_end_id", "expected_fitid"),
+    [
+        ("end-to-end-ref", "end-to-end-ref"),
+        ("NOTPROVIDED", None),
+    ],
+)
+def test_parse_original_currency(
+    amount_tag: str, end_to_end_id: str, expected_fitid: Optional[str]
+) -> None:
+    namespace = "urn:iso:std:iso:20022:tech:xsd:camt.053"
+    parser = Iso20022Parser("")
+    parser.xmlns = {"s": namespace}
+    parser.statement = Statement()
+    parser.statement.currency = "CHF"
+    ntry = ET.fromstring(
+        f"""<Ntry xmlns="{namespace}">
+            <Amt Ccy="CHF">357.10</Amt>
+            <CdtDbtInd>CRDT</CdtDbtInd>
+            <BookgDt><Dt>2025-02-06</Dt></BookgDt>
+            <ValDt><Dt>2025-02-06</Dt></ValDt>
+            <NtryDtls><TxDtls>
+                <Refs>
+                    <AcctSvcrRef>foreign-currency-ref</AcctSvcrRef>
+                    <EndToEndId>{end_to_end_id}</EndToEndId>
+                </Refs>
+                <AmtDtls><{amount_tag}>
+                    <Amt Ccy="EUR">385.14</Amt>
+                    <CcyXchg>
+                        <SrcCcy>EUR</SrcCcy><TrgtCcy>CHF</TrgtCcy>
+                        <XchgRate>0.9272</XchgRate>
+                    </CcyXchg>
+                </{amount_tag}></AmtDtls>
+            </TxDtls></NtryDtls>
+        </Ntry>"""
+    )
+
+    line = parser._parse_line(ntry)
+    assert line is not None
+    assert line.orig_currency is not None
+    assert line.orig_currency.symbol == "EUR"
+    assert line.orig_currency.rate == Decimal("0.9272")
+    assert line.id == expected_fitid
+    assert line.refnum == "foreign-currency-ref"
+
+    parser.statement.lines.append(line)
+    ofx = OfxWriter(parser.statement).toxml()
+    assert "<ORIG_CURRENCY><CURSYM>EUR</CURSYM>" in ofx
+    if expected_fitid is None:
+        assert "<FITID>" not in ofx
+    else:
+        assert f"<FITID>{expected_fitid}</FITID>" in ofx
+    assert "<REFNUM>foreign-currency-ref</REFNUM>" in ofx
 
 
 def test_parse_gcamp6() -> None:
